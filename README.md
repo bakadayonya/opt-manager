@@ -124,11 +124,26 @@ quit, exit, q       退出
 ├── LICENSE
 ├── README.md
 └── src
-    ├── json.hpp        # 极简 JSON 解析/序列化（零依赖）
-    ├── manager.hpp     # 核心管理器接口
-    ├── manager.cpp     # 发现/添加/移除/同步/重建实现
-    └── main.cpp        # CLI 子命令 + 交互式 REPL
+    ├── json.hpp / json.cpp      # 极简 JSON 解析/序列化（std::expected 错误处理）
+    ├── model.hpp / model.cpp    # 领域类型（Entry/Config/Software/LinkKind）
+    ├── fsutil.hpp / fsutil.cpp  # 文件系统工具（发现/符号链接/包装脚本）
+    ├── config.hpp / config.cpp  # 配置持久化（JSON 读写）
+    ├── manager.hpp / manager.cpp# 核心管理器（add/remove/adopt/rebuild/sync）
+    ├── ui.hpp / ui.cpp          # 输出格式化与交互提示
+    ├── repl.hpp / repl.cpp      # 交互式 REPL
+    ├── cli.hpp / cli.cpp        # 命令行参数解析
+    └── main.cpp                 # 薄入口：解析→分发
 ```
+
+## 技术要点
+
+- **C++23**：`std::expected`（错误处理）、`std::print`/`std::format`（输出）、
+  `std::span`、`std::ranges`、`std::string_view`、`std::optional`。
+- **零外部依赖**：仅用标准库，自带极简 JSON，编译为单个二进制。
+- **分层清晰**：模型（model）→ 持久化（config）→ 领域逻辑（manager）→
+  表现层（ui/repl/cli）→ 入口（main），依赖单向。
+- **依赖注入**：`Manager::add` 通过 `ConfirmFn` 回调处理冲突，核心逻辑
+  不直接读写终端，便于测试。
 
 ## 许可证
 

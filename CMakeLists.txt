@@ -11,7 +11,14 @@ endif()
 
 add_executable(opt-manager
   src/main.cpp
+  src/cli.cpp
+  src/config.cpp
+  src/fsutil.cpp
+  src/json.cpp
   src/manager.cpp
+  src/model.cpp
+  src/repl.cpp
+  src/ui.cpp
 )
 
 target_include_directories(opt-manager PRIVATE src)
