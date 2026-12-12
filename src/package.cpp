@@ -24,7 +24,7 @@ std::vector<std::string> string_array(const om::json::Value* v) {
 
 }  // namespace
 
-std::optional<std::vector<Command>> load(const fs::path& dir) {
+std::optional<Manifest> load(const fs::path& dir) {
   const fs::path manifest = dir / kManifestName;
   std::error_code ec;
   if (!fs::exists(manifest, ec)) return std::nullopt;
@@ -37,10 +37,12 @@ std::optional<std::vector<Command>> load(const fs::path& dir) {
 
   const std::vector<std::string> prefix = string_array(parsed->find("prefix"));
 
-  const auto* commands = parsed->find("commands");
-  if (!commands || !commands->is_array()) return std::nullopt;
+  Manifest out;
+  out.exclude = string_array(parsed->find("exclude"));
 
-  std::vector<Command> result;
+  const auto* commands = parsed->find("commands");
+  if (!commands || !commands->is_array()) return out;
+
   for (const auto& item : commands->as_array()) {
     if (!item.is_object()) continue;
 
@@ -67,9 +69,9 @@ std::optional<std::vector<Command>> load(const fs::path& dir) {
     for (auto& a : string_array(item.find("args"))) argv.push_back(std::move(a));
     cmd.argv = std::move(argv);
 
-    result.push_back(std::move(cmd));
+    out.commands.push_back(std::move(cmd));
   }
-  return result;
+  return out;
 }
 
 }  // namespace om::package

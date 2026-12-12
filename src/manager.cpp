@@ -62,7 +62,22 @@ std::vector<Software> Manager::discover() const {
     }
 
     // Load custom script wrappers declared by opt-manager.json.
-    if (auto commands = package::load(dir)) sw.commands = std::move(*commands);
+    if (auto manifest = package::load(dir)) {
+      sw.commands = std::move(manifest->commands);
+
+      // Apply `exclude`: drop declared commands and auto-discovered
+      // executables whose name is excluded (e.g. binaries that won't run).
+      if (!manifest->exclude.empty()) {
+        const auto excluded = [&](std::string_view name) {
+          return std::ranges::find(manifest->exclude, name) != manifest->exclude.end();
+        };
+        std::erase_if(sw.commands, [&](const Command& c) { return excluded(c.name); });
+        std::erase_if(sw.executables, [&](const fs::path& exe) {
+          return excluded(exe.filename().string());
+        });
+        if (sw.executables.empty()) sw.jar.reset();
+      }
+    }
 
     // When a manifest declares commands and there is no bin/ subdir, those
     // commands are authoritative: drop same-named bare executables so the same

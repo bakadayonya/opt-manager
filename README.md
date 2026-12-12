@@ -132,7 +132,8 @@ quit, exit, q       退出（或 Ctrl-D / EOF）
       "program": "aapt2",
       "args": ["--verbose"]
     }
-  ]
+  ],
+  "exclude": ["lld", "bcc_compat"]
 }
 ```
 
@@ -145,6 +146,7 @@ quit, exit, q       退出（或 Ctrl-D / EOF）
 | `commands[].name` | `string` | 是 | 包装脚本名（放入 `/opt/bin` 的名字） |
 | `commands[].program` | `string` | 是 | 实际执行的程序：绝对路径、相对路径（相对软件目录解析）、或裸命令名（走 `PATH`） |
 | `commands[].args` | `string[]` | 否 | 追加在 `program` 之后的固定参数 |
+| `exclude` | `string[]` | 否 | 排除自动发现的可执行文件/命令（如缺库无法运行、或已由其它软件包提供同名的） |
 
 生成的包装脚本内容为：
 
