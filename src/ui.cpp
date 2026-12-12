@@ -138,13 +138,15 @@ void print_add_result(const AddResult& result) {
 }
 
 void print_rebuild(const RebuildSummary& summary) {
-  std::print("重建完成: 创建 {} 个链接", summary.created);
+  std::print("重建完成: 创建 {}，跳过 {}，保留文件 {}", summary.created, summary.skipped,
+             summary.kept);
   if (summary.missing) std::print("，{} 个目标缺失", summary.missing);
   std::print("\n");
 }
 
 void print_sync(const SyncSummary& summary) {
-  std::print("同步完成: 新建 {}，修复 {}", summary.created, summary.repaired);
+  std::print("同步完成: 新建 {}，修复 {}，跳过 {}，保留文件 {}", summary.created,
+             summary.repaired, summary.skipped, summary.kept);
   if (summary.orphan) std::print("，孤儿链接 {}", summary.orphan);
   if (summary.missing) std::print("，目标缺失 {}", summary.missing);
   std::print("\n");

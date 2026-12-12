@@ -347,25 +347,55 @@ RebuildSummary Manager::rebuild() {
   RebuildSummary summary;
   std::error_code ec;
   const fs::path bin = fs::path(config_.bin_dir);
+  fs::create_directories(bin, ec);
 
   // Snapshot entries, then reset (add_one re-populates from the snapshot).
   const std::vector<Entry> snapshot = std::move(config_.entries);
   config_.entries.clear();
 
-  if (fs::exists(bin, ec)) fs::remove_all(bin, ec);
-  fs::create_directories(bin, ec);
-
   for (const auto& e : snapshot) {
-    const AddOutcome o = add_one(e, /*force=*/true, /*resolve=*/{}, /*rename=*/{});
-    if (o.status == AddStatus::Added) {
-      ++summary.created;
-    } else if (o.status == AddStatus::Missing) {
+    const fs::path link_path = om::link_path(config_, e.link);
+
+    // Already correct (same path / same content): skip, don't recreate.
+    if (fsutil::link_matches(link_path, e)) {
+      config_.entries.push_back(e);
+      ++summary.skipped;
+      continue;
+    }
+
+    // Regular file already occupies the name: user-managed file wins.
+    if (fs::is_regular_file(link_path, ec)) {
+      config_.entries.push_back(e);  // keep entry for status reporting
+      ++summary.kept;
+      std::cerr << "保留: " << e.link << "（已有普通文件，跳过）\n";
+      continue;
+    }
+
+    if (e.target.find('/') != std::string::npos && !fs::exists(e.target, ec)) {
       ++summary.missing;
       std::cerr << "不存在: " << e.link << " -> " << e.target << '\n';
-    } else {
-      std::cerr << "失败: " << e.link << " (" << o.detail << ")\n";
+      config_.entries.push_back(e);  // keep so status reports 目标缺失
+      continue;
     }
+
+    // Remove any stale link (symlink pointing elsewhere) and recreate.
+    if (fs::exists(link_path, ec) || fs::is_symlink(link_path, ec)) {
+      fs::remove(link_path, ec);
+    }
+    const AddOutcome o = add_one(e, /*force=*/true, /*resolve=*/{}, /*rename=*/{});
+    if (o.status == AddStatus::Added) ++summary.created;
+    else std::cerr << "失败: " << e.link << " (" << o.detail << ")\n";
   }
+
+  // Remove orphan symlinks not in config (best-effort cleanup).
+  for (auto it = fs::directory_iterator(bin, ec); !ec && it != fs::directory_iterator();
+       ++it) {
+    const fs::path p = it->path();
+    std::error_code sec;
+    if (!fs::is_symlink(p, sec)) continue;
+    if (!find_entry(config_, p.filename().string())) fs::remove(p, sec);
+  }
+
   save();
   return summary;
 }
@@ -382,17 +412,25 @@ SyncSummary Manager::sync() {
   // Repair managed entries (re-populates config).
   for (const auto& e : snapshot) {
     const fs::path link_path = om::link_path(config_, e.link);
+
+    if (fsutil::link_matches(link_path, e)) {
+      config_.entries.push_back(e);  // healthy
+      ++summary.skipped;
+      continue;
+    }
+    if (fs::is_regular_file(link_path, ec)) {
+      config_.entries.push_back(e);  // keep; user-managed file wins
+      ++summary.kept;
+      std::cerr << "保留: " << e.link << "（已有普通文件，跳过）\n";
+      continue;
+    }
     if (e.target.find('/') != std::string::npos && !fs::exists(e.target, ec)) {
       ++summary.missing;
       std::cerr << "不存在: " << e.link << " -> " << e.target << '\n';
       config_.entries.push_back(e);  // keep so status reports 目标缺失
       continue;
     }
-    if (fsutil::link_matches(link_path, e)) {
-      config_.entries.push_back(e);  // healthy
-      continue;
-    }
-    if (fs::exists(link_path, ec)) {
+    if (fs::exists(link_path, ec) || fs::is_symlink(link_path, ec)) {
       fs::remove(link_path, ec);
       ++summary.repaired;
     }

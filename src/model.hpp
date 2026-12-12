@@ -82,13 +82,17 @@ struct AddResult {
 
 // Summary for rebuild/sync operations (reported by the UI layer).
 struct RebuildSummary {
-  int created = 0;
-  int missing = 0;
+  int created = 0;   // links (re)created
+  int skipped = 0;   // already correct, left untouched
+  int kept = 0;      // regular file (user-managed) preserved
+  int missing = 0;   // target missing
 };
 
 struct SyncSummary {
   int created = 0;
   int repaired = 0;
+  int skipped = 0;   // already correct
+  int kept = 0;      // regular file preserved
   int orphan = 0;
   int missing = 0;
 };
