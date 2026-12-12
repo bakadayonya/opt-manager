@@ -23,7 +23,22 @@ Config from_json(const om::json::Value& root) {
       if (const auto v = item.get_string("link")) e.link = *v;
       if (const auto v = item.get_string("target")) e.target = *v;
       if (const auto v = item.get_string("software")) e.software = *v;
-      if (const auto v = item.get_string("kind")) e.kind = link_kind_from(*v);
+
+      const std::string kind = item.get_string("kind").value_or("symlink");
+      if (kind == "wrapper") {
+        // Legacy java -jar wrapper: migrate to Script with explicit argv.
+        e.kind = LinkKind::Script;
+        e.argv = {"java", "-jar", e.target};
+      } else {
+        e.kind = link_kind_from(kind);
+        if (e.kind == LinkKind::Script) {
+          if (const auto* argv = item.find("argv"); argv && argv->is_array()) {
+            for (const auto& t : argv->as_array())
+              if (t.is_string()) e.argv.push_back(t.as_string());
+          }
+        }
+      }
+
       if (!e.link.empty() && !e.target.empty()) cfg.entries.push_back(std::move(e));
     }
   }
@@ -45,6 +60,11 @@ om::json::Value to_json(const Config& cfg) {
     o.set("target", Value(e.target));
     o.set("software", Value(e.software));
     o.set("kind", Value(std::string(to_string(e.kind))));
+    if (e.kind == LinkKind::Script && !e.argv.empty()) {
+      Value argv(om::json::Array{});
+      for (const auto& t : e.argv) argv.push(Value(t));
+      o.set("argv", std::move(argv));
+    }
     arr.push(std::move(o));
   }
   root.set("entries", std::move(arr));

@@ -17,8 +17,13 @@ namespace fs = std::filesystem;
 
 namespace om {
 
-// Callback invoked when add() hits a conflict and needs a user decision.
-using ConfirmFn = std::function<bool(std::string_view detail)>;
+// How to resolve a name conflict when adding a link.
+enum class ConflictAction { Skip, Overwrite, Rename };
+
+// Callback invoked when add() hits a conflict; returns the chosen action.
+using ResolveFn = std::function<ConflictAction(std::string_view detail)>;
+// Callback for a new link name (Rename action); nullopt cancels the add.
+using RenameFn = std::function<std::optional<std::string>()>;
 
 class Manager {
  public:
@@ -37,10 +42,10 @@ class Manager {
   [[nodiscard]] std::vector<Software> discover() const;
   [[nodiscard]] std::optional<Software> find_software(std::string_view name) const;
 
-  // Add executables of `software` to bin_dir. Empty exe_names adds all.
-  // `force` overwrites conflicts; otherwise `confirm` is consulted.
+  // Add executables/commands of `software` to bin_dir. Empty exe_names adds
+  // all. `force` overwrites conflicts; otherwise `resolve`/`rename` are used.
   AddResult add(std::string_view software, std::span<const std::string> exe_names,
-                bool force, const ConfirmFn& confirm = {});
+                bool force, const ResolveFn& resolve = {}, const RenameFn& rename = {});
 
   // Remove links for a software (or specific link names). Returns count removed.
   int remove(std::string_view software, std::span<const std::string> links);
@@ -58,7 +63,8 @@ class Manager {
   fs::path config_path_;
   Config config_;
 
-  AddOutcome add_one(const Entry& e, bool force, const ConfirmFn& confirm);
+  AddOutcome add_one(const Entry& e, bool force, const ResolveFn& resolve,
+                     const RenameFn& rename);
 };
 
 }  // namespace om

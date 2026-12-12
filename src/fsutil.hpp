@@ -36,4 +36,11 @@ namespace om::fsutil {
 // Read a whole regular file into a string.
 [[nodiscard]] std::string read_file(const fs::path& path);
 
+// POSIX shell single-quote a token (only when necessary).
+[[nodiscard]] std::string shell_quote(std::string_view token);
+
+// Render the full wrapper script body for an argv prefix:
+//   #!/bin/sh\n\nexec <argv...> "$@"
+[[nodiscard]] std::string render_script(const std::vector<std::string>& argv);
+
 }  // namespace om::fsutil

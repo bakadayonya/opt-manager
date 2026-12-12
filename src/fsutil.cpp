@@ -87,10 +87,17 @@ std::string resolve_symlink(const fs::path& link) {
 
 bool link_matches(const fs::path& link_path, const Entry& e) {
   std::error_code ec;
-  if (e.kind == LinkKind::Wrapper) {
+  if (e.kind == LinkKind::Script) {
     if (!fs::is_regular_file(link_path, ec)) return false;
     const std::string content = read_file(link_path);
-    return content.find(e.target) != std::string::npos;
+    if (content == render_script(e.argv)) return true;
+    // Legacy java -jar wrappers used double quotes around the jar path.
+    if (e.argv.size() == 3 && e.argv[0] == "java" && e.argv[1] == "-jar") {
+      const std::string legacy =
+          "#!/bin/sh\n\nexec java -jar \"" + e.target + "\" \"$@\"\n";
+      return content == legacy;
+    }
+    return false;
   }
   if (!fs::is_symlink(link_path, ec)) return false;
   return resolve_symlink(link_path) == normalized(e.target);
@@ -100,6 +107,38 @@ std::string read_file(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) return {};
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::string shell_quote(std::string_view token) {
+  // Safe characters need no quoting.
+  const auto is_safe = [](unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '@' || c == '%' || c == '+' ||
+           c == '=' || c == ':' || c == ',' || c == '.' || c == '/' || c == '-';
+  };
+  bool safe = !token.empty();
+  for (unsigned char c : token) {
+    if (!is_safe(c)) { safe = false; break; }
+  }
+  if (safe) return std::string(token);
+
+  // Single-quote with the standard '\'' escape for embedded quotes.
+  std::string out = "'";
+  for (char c : token) {
+    if (c == '\'') out += "'\\''";
+    else out += c;
+  }
+  out += '\'';
+  return out;
+}
+
+std::string render_script(const std::vector<std::string>& argv) {
+  std::string s = "#!/bin/sh\n\nexec";
+  for (const auto& a : argv) {
+    s += ' ';
+    s += shell_quote(a);
+  }
+  s += " \"$@\"\n";
+  return s;
 }
 
 }  // namespace om::fsutil

@@ -1,5 +1,6 @@
 #include "repl.hpp"
 
+#include <optional>
 #include <print>
 #include <sstream>
 #include <string>
@@ -13,24 +14,39 @@ namespace om::repl {
 namespace {
 
 void print_help() {
-  std::print("命令: list, status, add <软件> [exe...], remove <软件> [链接...],\n"
+  std::print("命令: list, status, add <软件> [名称...], remove <软件> [链接...],\n"
              "      adopt, sync, rebuild, help, quit\n");
 }
 
-// Interactive confirm callback for add() conflicts.
-bool confirm_conflict(std::string_view detail) {
+// Interactive conflict resolution: overwrite / skip / rename.
+ConflictAction resolve_conflict(line_edit::Editor& editor, std::string_view detail) {
   std::print("冲突: {}\n", detail);
-  return ui::confirm("是否覆盖?");
+  while (true) {
+    auto answer = editor.read("  [y]覆盖  [n]跳过  [r]重命名  (默认 n): ");
+    if (!answer) return ConflictAction::Skip;  // EOF
+    if (answer->empty() || (*answer)[0] == 'n' || (*answer)[0] == 'N')
+      return ConflictAction::Skip;
+    if ((*answer)[0] == 'y' || (*answer)[0] == 'Y') return ConflictAction::Overwrite;
+    if ((*answer)[0] == 'r' || (*answer)[0] == 'R') return ConflictAction::Rename;
+    std::print("  请输入 y / n / r\n");
+  }
+}
+
+std::optional<std::string> ask_rename(line_edit::Editor& editor) {
+  auto name = editor.read("  新链接名: ");
+  if (!name || name->empty()) return std::nullopt;
+  return name;
 }
 
 }  // namespace
 
-void run(Manager& mgr) {
-  std::print("opt-manager 交互模式（输入 help 查看命令，quit 退出）\n");
+void run(Manager& mgr, line_edit::Editor& editor) {
+  std::print("opt-manager 交互模式（输入 help 查看命令，Ctrl-D 或 quit 退出）\n");
   while (true) {
-    const auto line = ui::prompt("opt> ");
+    const auto line = editor.read("opt> ");
     if (!line) break;  // EOF
     if (line->empty()) continue;
+    editor.add_history(*line);
 
     std::istringstream ss(*line);
     std::string cmd;
@@ -59,19 +75,23 @@ void run(Manager& mgr) {
       continue;
     }
     if (cmd == "rebuild") {
-      if (ui::confirm("将清空 /opt/bin 并从配置重建，确认？")) ui::print_rebuild(mgr.rebuild());
+      auto answer = editor.read("将清空 /opt/bin 并从配置重建，确认? [y/N] ");
+      if (answer && (*answer == "y" || *answer == "Y")) ui::print_rebuild(mgr.rebuild());
       continue;
     }
     if (cmd == "add") {
       std::string software;
       ss >> software;
       if (software.empty()) {
-        std::print("用法: add <软件> [exe...]\n");
+        std::print("用法: add <软件> [名称...]\n");
         continue;
       }
-      std::vector<std::string> exes;
-      for (std::string t; ss >> t;) exes.push_back(std::move(t));
-      ui::print_add_result(mgr.add(software, exes, /*force=*/false, confirm_conflict));
+      std::vector<std::string> names;
+      for (std::string t; ss >> t;) names.push_back(std::move(t));
+
+      ResolveFn resolve = [&](std::string_view d) { return resolve_conflict(editor, d); };
+      RenameFn rename = [&]() { return ask_rename(editor); };
+      ui::print_add_result(mgr.add(software, names, /*force=*/false, resolve, rename));
       continue;
     }
     if (cmd == "remove" || cmd == "rm") {

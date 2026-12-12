@@ -7,6 +7,7 @@
 
 #include "cli.hpp"
 #include "config.hpp"
+#include "line_edit.hpp"
 #include "manager.hpp"
 #include "repl.hpp"
 #include "ui.hpp"
@@ -18,7 +19,12 @@ using om::Manager;
 
 namespace ui = om::ui;
 
-int run_command(Manager& mgr, const Options& opts) {
+// History file lives next to the config file.
+std::string history_path(const Manager& mgr) {
+  return (mgr.config_path().parent_path() / "history").string();
+}
+
+int run_command(Manager& mgr, const Options& opts, om::line_edit::Editor& editor) {
   const auto& pos = opts.positional;
   const std::string& cmd = pos[0];
 
@@ -28,11 +34,12 @@ int run_command(Manager& mgr, const Options& opts) {
     ui::print_status(mgr.config(), mgr.config_path().string());
   } else if (cmd == "add") {
     if (pos.size() < 2) {
-      std::print(std::cerr, "用法: opt-manager add <软件> [exe...]\n");
+      std::print(std::cerr, "用法: opt-manager add <软件> [名称...]\n");
       return 2;
     }
-    std::vector<std::string> exes(pos.begin() + 2, pos.end());
-    const om::AddResult r = mgr.add(pos[1], exes, opts.force, /*confirm=*/{});
+    std::vector<std::string> names(pos.begin() + 2, pos.end());
+    const om::AddResult r = mgr.add(pos[1], names, opts.force, /*resolve=*/{},
+                                    /*rename=*/{});
     ui::print_add_result(r);
     if (!r.ok() && !opts.force) return 1;
   } else if (cmd == "remove" || cmd == "rm") {
@@ -47,7 +54,12 @@ int run_command(Manager& mgr, const Options& opts) {
   } else if (cmd == "sync") {
     ui::print_sync(mgr.sync());
   } else if (cmd == "rebuild") {
-    if (!opts.force && !ui::confirm("将清空 /opt/bin 并从配置重建，确认？")) return 1;
+    bool confirmed = opts.force;
+    if (!confirmed) {
+      auto answer = editor.read("将清空 /opt/bin 并从配置重建，确认? [y/N] ");
+      confirmed = answer && (*answer == "y" || *answer == "Y");
+    }
+    if (!confirmed) return 1;
     ui::print_rebuild(mgr.rebuild());
   } else {
     std::print(std::cerr, "未知命令: {}\n", cmd);
@@ -79,9 +91,16 @@ int main(int argc, char** argv) {
   if (opts->opt_dir) mgr.config().opt_dir = *opts->opt_dir;
   if (opts->bin_dir) mgr.config().bin_dir = *opts->bin_dir;
 
+  om::line_edit::Editor editor;
+  editor.load_history(history_path(mgr));
+
+  int rc = 0;
   if (opts->positional.empty()) {
-    om::repl::run(mgr);
-    return 0;
+    om::repl::run(mgr, editor);
+  } else {
+    rc = run_command(mgr, *opts, editor);
   }
-  return run_command(mgr, *opts);
+
+  editor.save_history(history_path(mgr));
+  return rc;
 }

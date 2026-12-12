@@ -7,17 +7,9 @@
 #include <utility>
 
 #include "fsutil.hpp"
+#include "package.hpp"
 
 namespace om {
-
-namespace {
-
-// Ask the user (via the injected callback) to overwrite a conflict.
-bool ask_overwrite(const ConfirmFn& confirm, const std::string& detail) {
-  return confirm && confirm(detail);
-}
-
-}  // namespace
 
 Manager::Manager(fs::path config_path) : config_path_(std::move(config_path)) {}
 
@@ -60,13 +52,30 @@ std::vector<Software> Manager::discover() const {
 
     const fs::path bin = dir / "bin";
     std::error_code bin_ec;
-    if (fs::is_directory(bin, bin_ec)) {
+    const bool has_bin = fs::is_directory(bin, bin_ec);
+    if (has_bin) {
       sw.executables = fsutil::collect_executables(bin);
     } else {
       // No bin/ subdir: look directly for executables, or a single jar.
       sw.executables = fsutil::collect_executables(dir);
       if (sw.executables.empty()) sw.jar = fsutil::find_single_jar(dir);
     }
+
+    // Load custom script wrappers declared by opt-manager.json.
+    if (auto commands = package::load(dir)) sw.commands = std::move(*commands);
+
+    // When a manifest declares commands and there is no bin/ subdir, those
+    // commands are authoritative: drop same-named bare executables so the same
+    // name is not offered both as a symlink and as a script.
+    if (!has_bin && !sw.commands.empty()) {
+      std::erase_if(sw.executables, [&](const fs::path& exe) {
+        return std::ranges::any_of(sw.commands, [&](const Command& c) {
+          return c.name == exe.filename().string();
+        });
+      });
+      if (sw.executables.empty()) sw.jar.reset();
+    }
+
     result.push_back(std::move(sw));
   }
   std::ranges::sort(result, {}, &Software::name);
@@ -81,7 +90,7 @@ std::optional<Software> Manager::find_software(std::string_view name) const {
 }
 
 AddResult Manager::add(std::string_view software, std::span<const std::string> exe_names,
-                       bool force, const ConfirmFn& confirm) {
+                       bool force, const ResolveFn& resolve, const RenameFn& rename) {
   AddResult result;
   const auto sw = find_software(software);
   if (!sw) {
@@ -91,34 +100,50 @@ AddResult Manager::add(std::string_view software, std::span<const std::string> e
     return result;
   }
 
-  // Select executables: all, or the named subset.
-  std::vector<fs::path> targets;
+  // Build candidate entries (symlinks from executables + scripts from commands).
+  struct Candidate {
+    std::string name;
+    Entry entry;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(sw->executables.size() + sw->commands.size() + 1);
+
+  for (const auto& exe : sw->executables) {
+    Entry e{exe.filename().string(), exe.string(), sw->name, LinkKind::Symlink, {}};
+    candidates.push_back({e.link, std::move(e)});
+  }
+  for (const auto& cmd : sw->commands) {
+    Entry e{cmd.name, cmd.program, sw->name, LinkKind::Script, cmd.argv};
+    candidates.push_back({e.link, std::move(e)});
+  }
+  // A software with a single jar (and no other candidates) gets a java wrapper.
+  if (candidates.empty() && sw->jar) {
+    const std::string jar = sw->jar->string();
+    Entry e{sw->name, jar, sw->name, LinkKind::Script, {"java", "-jar", jar}};
+    candidates.push_back({e.link, std::move(e)});
+  }
+
+  // Select: all, or the named subset.
+  std::vector<Candidate> selected;
   if (exe_names.empty()) {
-    targets = sw->executables;
+    selected = candidates;
   } else {
     for (const auto& name : exe_names) {
-      auto it = std::ranges::find_if(sw->executables, [&](const fs::path& exe) {
-        return exe.filename().string() == name;
+      auto it = std::ranges::find_if(candidates, [&](const Candidate& c) {
+        return c.name == name;
       });
-      if (it == sw->executables.end()) {
+      if (it == candidates.end()) {
         result.outcomes.push_back(
             {AddStatus::Missing, name, {},
-             "可执行文件 '" + name + "' 不存在于 " + sw->dir.string()});
+             "可执行文件或命令 '" + name + "' 不存在于 " + sw->dir.string()});
       } else {
-        targets.push_back(*it);
+        selected.push_back(std::move(*it));
       }
     }
   }
 
-  for (const auto& exe : targets) {
-    const Entry e{exe.filename().string(), exe.string(), sw->name, LinkKind::Symlink};
-    result.outcomes.push_back(add_one(e, force, confirm));
-  }
-
-  // A software with a single jar (and no plain executables) gets a wrapper.
-  if (targets.empty() && sw->jar && exe_names.empty()) {
-    const Entry e{sw->name, sw->jar->string(), sw->name, LinkKind::Wrapper};
-    result.outcomes.push_back(add_one(e, force, confirm));
+  for (auto& c : selected) {
+    result.outcomes.push_back(add_one(c.entry, force, resolve, rename));
   }
 
   // Persist: duplicate detection may have recorded an unmanaged link, and
@@ -127,65 +152,102 @@ AddResult Manager::add(std::string_view software, std::span<const std::string> e
   return result;
 }
 
-AddOutcome Manager::add_one(const Entry& e, bool force, const ConfirmFn& confirm) {
+AddOutcome Manager::add_one(const Entry& e, bool force, const ResolveFn& resolve,
+                            const RenameFn& rename) {
   AddOutcome o;
   o.link = e.link;
   o.target = e.target;
 
-  // 1. Source must exist.
-  std::error_code ec;
-  if (!fs::exists(e.target, ec)) {
-    o.status = AddStatus::Missing;
-    o.detail = "目标不存在: " + e.target;
-    return o;
-  }
+  Entry entry = e;  // mutable copy (Rename mutates the link name)
 
-  const fs::path link_path = om::link_path(config_, e.link);
+  while (true) {
+    // 1. Source must exist. Bare command names (no '/') resolve via PATH and
+    //    are trusted without a filesystem check.
+    std::error_code ec;
+    if (entry.target.find('/') != std::string::npos && !fs::exists(entry.target, ec)) {
+      o.status = AddStatus::Missing;
+      o.link = entry.link;
+      o.detail = "目标不存在: " + entry.target;
+      return o;
+    }
 
-  // 2. Link already matches -> duplicate.
-  if (fsutil::link_matches(link_path, e)) {
-    o.status = AddStatus::Duplicate;
-    o.detail = e.kind == LinkKind::Wrapper ? "已存在指向同一目标的包装脚本"
-                                           : "已存在指向同一目标的链接";
-    if (!find_entry(config_, e.link)) config_.entries.push_back(e);
-    return o;
-  }
+    const fs::path link_path = om::link_path(config_, entry.link);
 
-  // 3. Link name recorded for another target -> conflict.
-  if (const Entry* existing = find_entry(config_, e.link)) {
-    if (existing->target != e.target || existing->kind != e.kind) {
-      if (!force) {
-        o.status = AddStatus::Conflict;
-        o.detail = "链接名 '" + e.link + "' 已被软件 '" + existing->software +
-                   "' 占用（指向 " + existing->target + "）";
-        if (!ask_overwrite(confirm, o.detail)) return o;
-        force = true;  // user confirmed: also overwrite any on-disk file below
+    // 2. Link already matches -> duplicate.
+    if (fsutil::link_matches(link_path, entry)) {
+      o.status = AddStatus::Duplicate;
+      o.link = entry.link;
+      o.detail = entry.kind == LinkKind::Script ? "已存在指向同一目标的脚本"
+                                                : "已存在指向同一目标的链接";
+      if (!find_entry(config_, entry.link)) config_.entries.push_back(entry);
+      return o;
+    }
+
+    // 3. Link name recorded for another target -> conflict.
+    bool conflict = false;
+    if (const Entry* existing = find_entry(config_, entry.link)) {
+      conflict = existing->target != entry.target || existing->kind != entry.kind;
+      if (!conflict) {
+        std::erase_if(config_.entries,
+                      [&](const Entry& x) { return x.link == entry.link; });
       }
     }
-    std::erase_if(config_.entries, [&](const Entry& x) { return x.link == e.link; });
+    // 4. Something else occupies the link path -> conflict.
+    if (!conflict && (fs::exists(link_path, ec) || fs::is_symlink(link_path, ec))) {
+      conflict = true;
+    }
+
+    if (conflict && !force) {
+      o.status = AddStatus::Conflict;
+      o.link = entry.link;
+      o.detail = [&]() -> std::string {
+        if (const Entry* existing = find_entry(config_, entry.link)) {
+          return "链接名 '" + entry.link + "' 已被软件 '" + existing->software +
+                 "' 占用（指向 " + existing->target + "）";
+        }
+        return "链接名 '" + entry.link + "' 已被现有文件占用";
+      }();
+
+      if (!resolve) return o;
+      const ConflictAction action = resolve(o.detail);
+      if (action == ConflictAction::Skip) return o;
+      if (action == ConflictAction::Overwrite) {
+        force = true;
+        continue;
+      }
+      // Rename: get a new name and retry.
+      if (rename) {
+        if (auto name = rename(); name && !name->empty()) {
+          entry.link = *name;
+          continue;
+        }
+      }
+      return o;
+    }
+
+    break;  // proceed to create (force, or no conflict)
   }
 
-  // 4. Something else occupies the link path -> conflict.
+  // Remove any existing entry / file, then create.
+  std::error_code ec;
+  std::erase_if(config_.entries,
+                [&](const Entry& x) { return x.link == entry.link; });
+  const fs::path link_path = om::link_path(config_, entry.link);
   if (fs::exists(link_path, ec) || fs::is_symlink(link_path, ec)) {
-    if (!force) {
-      o.status = AddStatus::Conflict;
-      o.detail = "链接名 '" + e.link + "' 已被现有文件占用";
-      if (!ask_overwrite(confirm, o.detail)) return o;
-    }
     fs::remove(link_path, ec);
   }
 
-  // 5. Create the link (symlink or wrapper script).
   std::error_code cec;
   fs::create_directories(link_path.parent_path(), cec);
-  if (e.kind == LinkKind::Wrapper) {
+  if (entry.kind == LinkKind::Script) {
     std::ofstream out(link_path);
     if (!out) {
       o.status = AddStatus::Conflict;
-      o.detail = "无法创建包装脚本 " + link_path.string();
+      o.link = entry.link;
+      o.detail = "无法创建脚本 " + link_path.string();
       return o;
     }
-    out << "#!/bin/sh\n\nexec java -jar \"" << e.target << "\" \"$@\"\n";
+    out << fsutil::render_script(entry.argv);
     out.close();
     fs::permissions(link_path,
                     fs::perms::owner_all | fs::perms::group_read |
@@ -193,16 +255,18 @@ AddOutcome Manager::add_one(const Entry& e, bool force, const ConfirmFn& confirm
                         fs::perms::others_exec,
                     cec);
   } else {
-    fs::create_symlink(e.target, link_path, cec);
+    fs::create_symlink(entry.target, link_path, cec);
     if (cec) {
       o.status = AddStatus::Conflict;
+      o.link = entry.link;
       o.detail = "无法创建链接: " + cec.message();
       return o;
     }
   }
 
-  config_.entries.push_back(e);
+  config_.entries.push_back(entry);
   o.status = AddStatus::Added;
+  o.link = entry.link;
   return o;
 }
 
@@ -257,7 +321,7 @@ int Manager::adopt() {
       if (slash != std::string::npos) software = rel.substr(0, slash);
     }
 
-    config_.entries.push_back({link, target, software, LinkKind::Symlink});
+    config_.entries.push_back({link, target, software, LinkKind::Symlink, {}});
     ++adopted;
   }
   if (adopted) save();
@@ -277,7 +341,7 @@ RebuildSummary Manager::rebuild() {
   fs::create_directories(bin, ec);
 
   for (const auto& e : snapshot) {
-    const AddOutcome o = add_one(e, /*force=*/true, /*confirm=*/{});
+    const AddOutcome o = add_one(e, /*force=*/true, /*resolve=*/{}, /*rename=*/{});
     if (o.status == AddStatus::Added) {
       ++summary.created;
     } else if (o.status == AddStatus::Missing) {
@@ -303,7 +367,7 @@ SyncSummary Manager::sync() {
   // Repair managed entries (re-populates config).
   for (const auto& e : snapshot) {
     const fs::path link_path = om::link_path(config_, e.link);
-    if (!fs::exists(e.target, ec)) {
+    if (e.target.find('/') != std::string::npos && !fs::exists(e.target, ec)) {
       ++summary.missing;
       std::cerr << "不存在: " << e.link << " -> " << e.target << '\n';
       config_.entries.push_back(e);  // keep so status reports 目标缺失
@@ -317,7 +381,8 @@ SyncSummary Manager::sync() {
       fs::remove(link_path, ec);
       ++summary.repaired;
     }
-    if (add_one(e, /*force=*/true, /*confirm=*/{}).status == AddStatus::Added)
+    if (add_one(e, /*force=*/true, /*resolve=*/{}, /*rename=*/{}).status ==
+        AddStatus::Added)
       ++summary.created;
   }
 

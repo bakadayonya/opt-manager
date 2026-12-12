@@ -1,8 +1,9 @@
 #include "ui.hpp"
 
-#include <format>
-#include <iostream>
+#include <map>
 #include <print>
+#include <string>
+#include <vector>
 
 #include "fsutil.hpp"
 
@@ -16,7 +17,7 @@ std::string usage() {
       "  opt-manager                进入交互模式\n"
       "  opt-manager list           列出 /opt 下的软件及其可执行文件\n"
       "  opt-manager status         显示已管理的链接及健康状态\n"
-      "  opt-manager add <软件> [exe...]  添加软件的可执行文件（默认全部）\n"
+      "  opt-manager add <软件> [exe...]  添加软件的可执行文件/命令\n"
       "  opt-manager remove <软件> [链接...] 移除链接\n"
       "  opt-manager adopt          把 /opt/bin 里已有的软链接纳入管理\n"
       "  opt-manager sync           修复缺失链接、报告孤儿/失效\n"
@@ -33,43 +34,81 @@ std::string usage() {
 std::string link_status(const Entry& e, const Config& cfg) {
   std::error_code ec;
   const fs::path p = om::link_path(cfg, e.link);
-  if (!fs::exists(e.target, ec)) return "目标缺失";
 
-  if (e.kind == LinkKind::Wrapper) {
-    // Wrapper entries are regular shell scripts referencing the jar.
-    const std::string content = fsutil::read_file(p);
-    if (content.empty()) return "链接缺失";
-    return content.find(e.target) != std::string::npos ? "正常" : "指向不一致";
+  if (e.kind == LinkKind::Script) {
+    if (!fs::exists(p, ec)) return "链接缺失";
+    return fsutil::link_matches(p, e) ? "正常" : "内容不一致";
   }
 
-  if (fs::is_symlink(p, ec)) {
-    const fs::path raw = fs::read_symlink(p, ec);
-    const fs::path resolved = raw.is_absolute() ? raw : p.parent_path() / raw;
-    std::error_code aec;
-    const std::string a = fs::absolute(resolved, aec).lexically_normal().string();
-    const std::string b = fs::absolute(e.target, aec).lexically_normal().string();
-    return a == b ? "正常" : "指向不一致";
-  }
+  // Symlink.
+  if (e.target.find('/') != std::string::npos && !fs::exists(e.target, ec))
+    return "目标缺失";
+  if (fsutil::link_matches(p, e)) return "正常";
+  if (fs::is_symlink(p, ec)) return "指向不一致";
   if (fs::exists(p, ec)) return "被普通文件占用";
   return "链接缺失";
 }
 
+namespace {
+
+// Collect every link-name a software package provides (executables, commands,
+// and the jar wrapper name), mapped to the providing software name.
+std::map<std::string, std::vector<std::string>> name_providers(
+    std::span<const Software> software) {
+  std::map<std::string, std::vector<std::string>> providers;
+  for (const auto& sw : software) {
+    std::vector<std::string> names;
+    for (const auto& exe : sw.executables) names.push_back(exe.filename().string());
+    for (const auto& cmd : sw.commands) names.push_back(cmd.name);
+    if (sw.jar) names.push_back(sw.name);
+
+    for (auto& n : names) {
+      auto& v = providers[n];
+      if (std::ranges::find(v, sw.name) == v.end()) v.push_back(sw.name);
+    }
+  }
+  return providers;
+}
+
+// Mark a name as conflicting (provided by >1 package).
+std::string conflict_mark(const std::string& name,
+                          const std::map<std::string, std::vector<std::string>>& providers) {
+  const auto it = providers.find(name);
+  if (it == providers.end() || it->second.size() <= 1) return {};
+  std::string s = "  [冲突: ";
+  for (size_t i = 0; i < it->second.size(); ++i) {
+    if (i) s += ", ";
+    s += it->second[i];
+  }
+  return s + "]";
+}
+
+}  // namespace
+
 void print_list(const Config& cfg, std::span<const Software> software) {
+  const auto providers = name_providers(software);
+
   std::print("=== /opt 软件一览（{}） ===\n", cfg.opt_dir);
   for (const auto& sw : software) {
     std::print("\n[{}]  {}\n", sw.name, sw.dir.string());
-    if (!sw.executables.empty()) {
-      for (const auto& exe : sw.executables) {
-        const Entry* e = find_entry(cfg, exe.filename().string());
-        std::print("  · {}", exe.filename().string());
-        if (e) std::print("  -> {}/{} [已管理]", cfg.bin_dir, e->link);
-        std::print("\n");
-      }
-    } else if (sw.jar) {
+    for (const auto& exe : sw.executables) {
+      const std::string name = exe.filename().string();
+      const Entry* e = find_entry(cfg, name);
+      std::print("  · {}", name);
+      if (e) std::print("  -> {}/{} [已管理]", cfg.bin_dir, e->link);
+      std::print("{}\n", conflict_mark(name, providers));
+    }
+    for (const auto& cmd : sw.commands) {
+      const Entry* e = find_entry(cfg, cmd.name);
+      std::print("  · {} (脚本)", cmd.name);
+      if (e) std::print("  -> {}/{} [已管理]", cfg.bin_dir, e->link);
+      std::print("{}\n", conflict_mark(cmd.name, providers));
+    }
+    if (sw.executables.empty() && sw.commands.empty() && sw.jar) {
       std::print("  · 单个 jar: {}（可用 add 生成 java -jar 包装脚本）\n",
                  sw.jar->filename().string());
-    } else {
-      std::print("  · （未发现可执行文件）\n");
+    } else if (sw.executables.empty() && sw.commands.empty()) {
+      std::print("  · （未发现可执行文件或命令）\n");
     }
   }
 }
@@ -82,7 +121,7 @@ void print_status(const Config& cfg, std::string_view config_path) {
   }
   for (const auto& e : cfg.entries) {
     std::print("  {}/{}  ->  {}   [{}]", cfg.bin_dir, e.link, e.target, link_status(e, cfg));
-    if (e.kind == LinkKind::Wrapper) std::print("  (包装脚本)");
+    if (e.kind == LinkKind::Script) std::print("  (脚本)");
     std::print("  来自: {}\n", e.software);
   }
 }
@@ -109,19 +148,6 @@ void print_sync(const SyncSummary& summary) {
   if (summary.orphan) std::print("，孤儿链接 {}", summary.orphan);
   if (summary.missing) std::print("，目标缺失 {}", summary.missing);
   std::print("\n");
-}
-
-std::optional<std::string> prompt(std::string_view label) {
-  std::print("{}", label);
-  std::cout.flush();
-  std::string line;
-  if (!std::getline(std::cin, line)) return std::nullopt;  // EOF
-  return line;
-}
-
-bool confirm(std::string_view label) {
-  const auto answer = prompt(std::format("{} [y/N] ", label));
-  return answer && (*answer == "y" || *answer == "Y");
 }
 
 }  // namespace om::ui

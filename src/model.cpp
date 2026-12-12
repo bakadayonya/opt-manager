@@ -7,13 +7,14 @@ namespace om {
 std::string_view to_string(LinkKind kind) noexcept {
   switch (kind) {
     case LinkKind::Symlink: return "symlink";
-    case LinkKind::Wrapper: return "wrapper";
+    case LinkKind::Script: return "script";
   }
   return "symlink";
 }
 
 LinkKind link_kind_from(std::string_view s) noexcept {
-  if (s == "wrapper") return LinkKind::Wrapper;
+  // "wrapper" is the legacy name for the old java -jar script kind.
+  if (s == "script" || s == "wrapper") return LinkKind::Script;
   return LinkKind::Symlink;
 }
 

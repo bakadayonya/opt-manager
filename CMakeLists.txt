@@ -15,8 +15,10 @@ add_executable(opt-manager
   src/config.cpp
   src/fsutil.cpp
   src/json.cpp
+  src/line_edit.cpp
   src/manager.cpp
   src/model.cpp
+  src/package.cpp
   src/repl.cpp
   src/ui.cpp
 )
