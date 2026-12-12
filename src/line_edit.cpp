@@ -40,21 +40,36 @@ class Editor::Impl {
  public:
   Impl() {
 #if defined(__unix__) || defined(__APPLE__)
-    if (::tcgetattr(STDIN_FILENO, &saved_) == 0) {
-      termios raw = saved_;
-      raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
-      raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL);
-      raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
-      raw.c_cc[VMIN] = 1;
-      raw.c_cc[VTIME] = 0;
-      if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) raw_ = true;
-    }
+    ::tcgetattr(STDIN_FILENO, &saved_);
 #endif
   }
 
-  ~Impl() {
+  ~Impl() { restore(); }
+
+  // Enter raw mode for reading one line. Returns false if unsupported.
+  bool enter_raw() {
 #if defined(__unix__) || defined(__APPLE__)
-    if (raw_) ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+    termios raw = saved_;
+    raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+    raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL);
+    raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+      raw_ = true;
+      return true;
+    }
+#endif
+    return false;
+  }
+
+  // Restore the terminal to its original (cooked) mode.
+  void restore() {
+#if defined(__unix__) || defined(__APPLE__)
+    if (raw_) {
+      ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+      raw_ = false;
+    }
 #endif
   }
 
@@ -114,6 +129,13 @@ class Editor::Impl {
   }
 
   std::optional<std::string> read_interactive(std::string_view prompt) {
+    // Raw mode only for the duration of this call: restore on every exit path.
+    struct RawGuard {
+      Impl& impl;
+      explicit RawGuard(Impl& i) : impl(i) { impl.enter_raw(); }
+      ~RawGuard() { impl.restore(); }
+    } guard(*this);
+
     std::string line;      // current line buffer
     size_t cursor = 0;     // cursor index into `line`
     size_t hist_idx = history_.size();  // size() == "not navigating"
